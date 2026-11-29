@@ -1,0 +1,15 @@
+[Unit]
+Description=Codex SSTP server for MikroTik RouterOS 6
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/codex-sstp-net
+ExecStart=/opt/accel-ppp/sbin/accel-pppd -c /etc/accel-ppp.conf -p /run/codex-sstp.pid
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

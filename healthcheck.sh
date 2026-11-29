@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-PANEL_PORT="${PANEL_PORT:-$(sed -n 's/^PANEL_PORT=//p' /etc/codex-vpn-panel.env 2>/dev/null | tr -dc '0-9')}"
+PANEL_PORT="${PANEL_PORT:-$(sed -n 's/^PANEL_PORT=//p' /etc/codex-vpn-panel.env 2>/dev/null | tr -dc '0-9' || true)}"
 PANEL_PORT="${PANEL_PORT:-1111}"
+SSTP_PORT="${SSTP_PORT:-$(sed -n 's/^SSTP_PORT=//p' /etc/codex-vpn-panel.env 2>/dev/null | tr -dc '0-9' || true)}"
 
 failed=0
 check_service() {
@@ -33,6 +34,10 @@ check_service openvpn-server@codex6
 check_service openvpn-server@codexudp
 check_service strongswan-starter
 check_service xl2tpd
+if [[ -n "$SSTP_PORT" ]]; then
+  check_service codex-sstp
+  check_port t "$SSTP_PORT"
+fi
 check_port t "$PANEL_PORT"
 check_port t 11941
 check_port u 11942
@@ -45,5 +50,4 @@ else
   failed=1
 fi
 exit "$failed"
-
 

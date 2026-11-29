@@ -7,6 +7,30 @@
 :local ipsecPsk "{{IPSEC_PSK}}"
 :local lanSubnet "{{LAN_SUBNET}}"
 :local wanInterface "{{WAN_INTERFACE}}"
+:local sstpEndpoint ($vpnDomain . ":{{SSTP_PORT}}")
+
+:if ([:len [/interface find where name=$wanInterface]] != 1) do={ :error "WAN port not found" }
+:if ([:len [/interface bridge port find where interface=$wanInterface]] > 0) do={ :error "WAN port is part of a LAN bridge. Select a dedicated WAN port." }
+:if ([:len [/ip address find where network="{{LAN_NETWORK}}" and disabled=no]] = 0) do={
+    :error "Existing LAN does not match --lan-subnet"
+}
+:if ([:len [/certificate find where common-name="Codex VPN CA" and trusted=yes]] = 0) do={
+    :if ([:len [/file find where name="mikrotik-ca.crt"]] = 0) do={ :error "Upload mikrotik-ca.crt first" }
+    /certificate import file-name="mikrotik-ca.crt" passphrase=""
+}
+
+:local wanClient [/ip dhcp-client find where interface=$wanInterface]
+:if ([:len $wanClient] = 0) do={
+    /ip dhcp-client add interface=$wanInterface add-default-route=yes default-route-distance=10 disabled=no
+    :set wanClient [/ip dhcp-client find where interface=$wanInterface]
+} else={
+    /ip dhcp-client set $wanClient add-default-route=yes default-route-distance=10 disabled=no
+}
+:for attempt from=1 to=12 do={
+    :if ([/ip dhcp-client get $wanClient status] != "bound") do={ :delay 2s }
+}
+:if ([/ip dhcp-client get $wanClient status] != "bound") do={ :error "No DHCP lease on WAN" }
+:local endpointIP [:resolve $vpnDomain]
 
 :put "[1/8] Removing only old Codex VPN objects..."
 /system scheduler remove [find where name="codex-endpoint-sync"]
@@ -14,47 +38,84 @@
 /ip route remove [find where comment="codex-vpn-primary-ovpn"]
 /ip route remove [find where comment="codex-vpn-backup-l2tp"]
 /ip route remove [find where comment="codex-vpn-endpoint"]
+/ip route remove [find where comment="codex-vpn-primary-sstp"]
 /ip firewall nat remove [find where comment="codex-lan-vpn-ovpn"]
 /ip firewall nat remove [find where comment="codex-lan-vpn-l2tp"]
+/ip firewall nat remove [find where comment="codex-lan-vpn-sstp"]
 /ip firewall filter remove [find where comment="codex-vpn-killswitch"]
 /ip firewall filter remove [find where comment="codex-vpn-endpoint-access"]
 /ip firewall filter remove [find where comment="codex-vpn-api-input"]
 /interface ovpn-client remove [find where name="ovpn-codex"]
 /interface l2tp-client remove [find where name="l2tp-codex"]
+/interface sstp-client remove [find where name="sstp-codex"]
+/ppp profile remove [find where name="codex-sstp-profile"]
 
 :put "[2/8] Preparing WAN and API..."
-:do { /ip dhcp-client set [find where interface=$wanInterface] add-default-route=yes default-route-distance=10 } on-error={ :log warning "No DHCP client found on selected WAN interface" }
-/ip service set api disabled=no port=8728 address=10.77.0.0/24,10.90.0.0/24,10.92.0.0/24
+/ip service set api disabled=no port=8728 address=($lanSubnet . ",10.93.0.1/32")
 
 :put "[3/8] Creating VPN clients..."
 /interface ovpn-client add name="ovpn-codex" connect-to=$vpnDomain port=11941 mode=ip user=$vpnUser password=$vpnPassword profile=default-encryption certificate=none verify-server-certificate=no auth=sha1 cipher=aes128 use-peer-dns=no add-default-route=no disabled=yes comment="codex-ovpn"
 /interface l2tp-client add name="l2tp-codex" connect-to=$vpnDomain user=$vpnUser password=$vpnPassword profile=default use-ipsec=yes ipsec-secret=$ipsecPsk allow=mschap2 max-mtu=1400 max-mru=1400 allow-fast-path=yes use-peer-dns=no add-default-route=no disabled=yes comment="codex-l2tp"
+/ppp profile add name="codex-sstp-profile" local-address=10.93.0.2 use-compression=no use-encryption=no use-mpls=no change-tcp-mss=yes
+/interface sstp-client add name="sstp-codex" connect-to=$sstpEndpoint user=$vpnUser password=$vpnPassword profile="codex-sstp-profile" authentication=mschap2 verify-server-certificate=yes verify-server-address-from-certificate=no tls-version=only-1.2 keepalive-timeout=120 max-mru=1400 max-mtu=1400 add-default-route=no disabled=yes
 
 :put "[4/8] Creating NAT and failover routes..."
 /ip firewall nat add chain=srcnat src-address=$lanSubnet out-interface=ovpn-codex action=masquerade comment="codex-lan-vpn-ovpn"
 /ip firewall nat add chain=srcnat src-address=$lanSubnet out-interface=l2tp-codex action=masquerade comment="codex-lan-vpn-l2tp"
-/ip route add dst-address=0.0.0.0/0 gateway=ovpn-codex distance=1 comment="codex-vpn-primary-ovpn"
+/ip firewall nat add chain=srcnat src-address=$lanSubnet out-interface=sstp-codex action=masquerade comment="codex-lan-vpn-sstp"
+/ip route add dst-address=0.0.0.0/0 gateway=ovpn-codex distance=3 comment="codex-vpn-primary-ovpn"
 /ip route add dst-address=0.0.0.0/0 gateway=l2tp-codex distance=2 comment="codex-vpn-backup-l2tp"
+/ip route add dst-address=0.0.0.0/0 gateway=sstp-codex distance=1 comment="codex-vpn-primary-sstp"
 
 :put "[5/8] Creating domain and WAN auto-sync..."
-/system script add name="codex-endpoint-sync" policy=read,write,policy,test source=":local domain \"{{VPN_DOMAIN}}\"; :do { :local newIP [:resolve \$domain]; :local dhcpIds [/ip dhcp-client find where status=\"bound\"]; :if ([:len \$dhcpIds] > 0) do={ :local d [:pick \$dhcpIds 0]; :local gw [/ip dhcp-client get \$d gateway]; :local rid [/ip route find where comment=\"codex-vpn-endpoint\"]; :local fid [/ip firewall filter find where comment=\"codex-vpn-endpoint-access\"]; :local newDst (\$newIP . \"/32\"); :if ([:len \$fid] > 0) do={ /ip firewall filter set \$fid dst-address=\$newIP; }; :if ([:len \$rid] = 0) do={ /ip route add dst-address=\$newDst gateway=\$gw distance=1 comment=\"codex-vpn-endpoint\"; } else={ :local oldDst [/ip route get \$rid dst-address]; :local oldGw [/ip route get \$rid gateway]; /ip route set \$rid dst-address=\$newDst gateway=\$gw disabled=no; :if ((\$oldDst != \$newDst) || (\$oldGw != \$gw)) do={ /interface l2tp-client disable [find name=\"l2tp-codex\"]; /interface ovpn-client disable [find name=\"ovpn-codex\"]; :delay 2s; /interface l2tp-client enable [find name=\"l2tp-codex\"]; /interface ovpn-client enable [find name=\"ovpn-codex\"]; }; }; }; } on-error={ :log warning \"codex endpoint sync failed\"; };"
+/system script add name="codex-endpoint-sync" policy=read,write,policy,test source={
+    :local name "codex-vpn-endpoint"
+    :local lease [/ip dhcp-client find where interface="{{WAN_INTERFACE}}" and status="bound"]
+    :if ([:len $lease] = 1) do={
+        :local gateway [/ip dhcp-client get $lease gateway]
+        :local route [/ip route find where comment=$name]
+        :if ([:len $route] > 0) do={
+            :if ([:tostr [/ip route get $route gateway]] != [:tostr $gateway]) do={
+                /ip route set $route gateway=$gateway
+            }
+        }
+        :do {
+            :local endpoint [:resolve "{{VPN_DOMAIN}}"]
+            :local destination ($endpoint . "/32")
+            :if ([:len $route] = 0) do={
+                /ip route add dst-address=$destination gateway=$gateway comment=$name
+            } else={
+                :if ([:tostr [/ip route get $route dst-address]] != $destination) do={
+                    /ip route set $route dst-address=$destination
+                }
+            }
+            :local rule [/ip firewall filter find where comment="codex-vpn-endpoint-access"]
+            :if ([:len $rule] > 0) do={
+                :if ([:tostr [/ip firewall filter get $rule dst-address]] != [:tostr $endpoint]) do={
+                    /ip firewall filter set $rule dst-address=$endpoint
+                }
+            }
+        } on-error={}
+    }
+}
 /system scheduler add name="codex-endpoint-sync" start-time=startup interval=1m on-event="codex-endpoint-sync" policy=read,write,policy,test
+:if ([:len [/ip dhcp-client get $wanClient script]] = 0) do={
+    /ip dhcp-client set $wanClient script="/system script run codex-endpoint-sync"
+}
 /system script run codex-endpoint-sync
 
 :put "[6/8] Enabling tunnels..."
 /interface l2tp-client enable [find where name="l2tp-codex"]
 /interface ovpn-client enable [find where name="ovpn-codex"]
+/interface sstp-client enable [find where name="sstp-codex"]
 
 :delay 8s
 :put "[7/8] Adding API access and leak protection..."
-/ip firewall filter add chain=input in-interface=ovpn-codex action=accept place-before=0 comment="codex-vpn-api-input"
-:local endpointIP [:resolve $vpnDomain]
+/ip firewall filter add chain=input in-interface=sstp-codex src-address=10.93.0.1 protocol=tcp dst-port=8728 action=accept place-before=0 comment="codex-vpn-api-input"
 /ip firewall filter add chain=forward protocol=tcp src-address=$lanSubnet dst-address=$endpointIP out-interface=$wanInterface dst-port=1111,22,4466 action=accept place-before=0 comment="codex-vpn-endpoint-access"
 /ip firewall filter add chain=forward src-address=$lanSubnet out-interface=$wanInterface action=drop place-before=1 comment="codex-vpn-killswitch"
 
 :put "[8/8] Finished. Current tunnel status:"
-/interface ovpn-client print detail where name="ovpn-codex"
-/interface l2tp-client print detail where name="l2tp-codex"
+/interface print where name~"^(sstp|ovpn|l2tp)-codex$"
 /ip route print where comment~"codex-vpn"
 :put "DONE - Open the panel and run the health check."
-

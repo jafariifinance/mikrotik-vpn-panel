@@ -7,8 +7,7 @@ import os
 import re
 import socket
 import subprocess
-import threading
-import base64
+import shutil
 from urllib.parse import parse_qs, urlparse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +28,7 @@ SERVER_HOST = os.environ.get("PANEL_SERVER_HOST", "127.0.0.1")
 SERVER_PORT = os.environ.get("PANEL_SERVER_PORT", "4466")
 DOMAIN = os.environ.get("VPN_DOMAIN", "vpn.example.com")
 PANEL_PORT = int(os.environ.get("PANEL_PORT", "1111"))
+PANEL_BIND = os.environ.get("PANEL_BIND", "0.0.0.0")
 
 def enc_len(n):
     if n < 0x80: return bytes([n])
@@ -94,12 +94,20 @@ def rows_to_dicts(rows):
         result.append(item)
     return result
 
+TUNNEL_TYPES = {
+    "ovpn-codex": "ovpn-client",
+    "l2tp-codex": "l2tp-client",
+    "sstp-codex": "sstp-client",
+}
+
+
 def router_state():
     if not ROUTER_PASSWORD:
-        return {"domain": DOMAIN, "ovpn": [], "l2tp": [], "routes": [], "nat": [], "stats": [], "addresses": [], "interfaces": [], "wireless": [], "arp": []}
+        return {"domain": DOMAIN, "ovpn": [], "l2tp": [], "sstp": [], "routes": [], "nat": [], "stats": [], "addresses": [], "interfaces": [], "wireless": [], "arp": []}
     jobs = [
-        ("ovpn", ["/interface/ovpn-client/print", "detail=yes"]),
-        ("l2tp", ["/interface/l2tp-client/print", "detail=yes"]),
+        ("ovpn", ["/interface/ovpn-client/print", "=.proplist=name,connect-to,port,running,disabled"]),
+        ("l2tp", ["/interface/l2tp-client/print", "=.proplist=name,connect-to,running,disabled"]),
+        ("sstp", ["/interface/sstp-client/print", "=.proplist=name,connect-to,running,disabled"]),
         ("routes", ["/ip/route/print", "detail=yes"]),
         ("nat", ["/ip/firewall/nat/print", "detail=yes"]),
         ("addresses", ["/ip/address/print", "detail=yes"]),
@@ -114,11 +122,24 @@ def router_state():
         return []
     with ThreadPoolExecutor(max_workers=8) as pool:
         values = list(pool.map(fetch, jobs))
-    ovpn, l2tp, routes, nat, addresses, interfaces, wireless, arp = values
-    stats = [{"name": x.get("out-interface", ""), "rx-byte": x.get("bytes", "0"), "tx-byte": "0", "packets": x.get("packets", "0")} for x in nat if x.get("out-interface") in {"ovpn-codex", "l2tp-codex"}]
-    interfaces = [x for x in interfaces if x.get("name") in {"ovpn-codex", "l2tp-codex"}]
-    addresses = [x for x in addresses if x.get("interface") in {"ovpn-codex", "l2tp-codex"}]
-    return {"domain": DOMAIN, "ovpn": ovpn, "l2tp": l2tp, "routes": routes, "nat": nat, "stats": stats, "addresses": addresses, "interfaces": interfaces, "wireless": wireless, "arp": arp}
+    ovpn, l2tp, sstp, routes, nat, addresses, interfaces, wireless, arp = values
+    stats = [{"name": x.get("out-interface", ""), "rx-byte": x.get("bytes", "0"), "tx-byte": "0", "packets": x.get("packets", "0")} for x in nat if x.get("out-interface") in TUNNEL_TYPES]
+    interfaces = [x for x in interfaces if x.get("name") in TUNNEL_TYPES]
+    addresses = [x for x in addresses if x.get("interface") in TUNNEL_TYPES]
+    return {"domain": DOMAIN, "ovpn": ovpn, "l2tp": l2tp, "sstp": sstp, "routes": routes, "nat": nat, "stats": stats, "addresses": addresses, "interfaces": interfaces, "wireless": wireless, "arp": arp}
+
+
+def toggle_tunnel(name, enabled):
+    if name not in TUNNEL_TYPES or not isinstance(enabled, bool):
+        raise ValueError("تونل یا وضعیت نامعتبر است")
+    path = "/interface/" + TUNNEL_TYPES[name]
+    rows = rows_to_dicts(api_call([path + "/print", "?name=" + name, "=.proplist=.id,name"]))
+    if len(rows) != 1:
+        raise ValueError("تونل روی میکروتیک پیدا نشد")
+    result = api_call([path + "/set", "=.id=" + rows[0][".id"], "=disabled=" + ("no" if enabled else "yes")])
+    if any(row[0] in {"!trap", "!fatal"} for row in result):
+        raise RuntimeError("میکروتیک تغییر وضعیت تونل را نپذیرفت")
+    return {"ok": True, "name": name, "enabled": enabled}
 
 def safe_ssh(command):
     if LOCAL_SERVER:
@@ -127,10 +148,16 @@ def safe_ssh(command):
     return subprocess.run(["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=5", "-i", SSH_KEY, "-p", str(SERVER_PORT), f"root@{SERVER_HOST}", command], capture_output=True, text=True, timeout=12)
 
 def server_state():
-    result = safe_ssh("systemctl is-active openvpn-server@codex6 openvpn-server@codexudp strongswan-starter xl2tpd; ss -lntup | grep -E ':(11941|11942|1701)\\b' || true")
+    services = "openvpn-server@codex6 openvpn-server@codexudp strongswan-starter xl2tpd"
+    if os.environ.get("SSTP_PORT") or (LOCAL_SERVER and Path("/etc/systemd/system/codex-sstp.service").exists()):
+        services += " codex-sstp"
+    result = safe_ssh("systemctl is-active " + services)
+    states = result.stdout.splitlines()
     metrics = safe_ssh("uptime -p; free -m | awk 'NR==2{print $3\"/\"$2}' ; df -P / | awk 'NR==2{print $5}'")
     lines = metrics.stdout.splitlines()
-    return {"ok": result.returncode == 0, "output": result.stdout + result.stderr, "domain": DOMAIN,
+    service_output = "\n".join(f"{name}: {state}" for name, state in zip(services.split(), states))
+    return {"ok": len(states) == len(services.split()) and all(state == "active" for state in states),
+            "output": service_output or result.stderr, "domain": DOMAIN,
             "uptime": lines[0] if len(lines) > 0 else "—", "memory": lines[1] if len(lines) > 1 else "—",
             "disk": lines[2] if len(lines) > 2 else "—"}
 
@@ -147,11 +174,11 @@ def users_state():
         with open("/etc/ppp/chap-secrets", "r", encoding="utf-8") as f:
             for line in f:
                 raw=line.strip(); disabled=raw.startswith("#"); parts=raw.lstrip("# ").split()
-                if parts and len(parts) >= 4:
+                if len(parts) == 4 and parts[1] in {"*", "codex-l2tp"}:
                     l2tp.append({"username": parts[0], "protocol": "L2TP/IPsec", "disabled": disabled})
     except OSError:
         pass
-    ovpn = [{"username": "mtvpn-ovpn", "protocol": "OpenVPN/PAM"}]
+    ovpn = []
     try:
         with open("/etc/openvpn/codex6-users", "r", encoding="utf-8") as f:
             for name in f.read().splitlines():
@@ -170,29 +197,47 @@ def users_state():
         active, leases = [], []
     return {"router": router, "l2tp": l2tp, "openvpn": ovpn, "active": active, "leases": leases}
 
+def managed_openvpn_users():
+    path = Path("/etc/openvpn/codex6-users")
+    return set(path.read_text(encoding="utf-8").splitlines()) if path.exists() else set()
+
+
 def create_vpn_user(protocol, username, password):
     if not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", username): raise ValueError("نام کاربری نامعتبر است")
     if not isinstance(password, str) or not 1 <= len(password) <= 128 or any(c in password for c in "\r\n"):
         raise ValueError("رمز نباید خالی یا دارای خط جدید باشد")
     if protocol == "failover":
         # One identity, two server-side credentials: TCP OpenVPN + UDP L2TP.
-        create_vpn_user("l2tp", username, password)
+        if not re.fullmatch(r"[A-Za-z0-9._@%+=:!-]+", password):
+            raise ValueError("رمز L2TP شامل نویسهٔ پشتیبانی‌نشده است")
         create_vpn_user("openvpn", username, password)
+        create_vpn_user("l2tp", username, password)
         return {"ok": True, "protocol": "failover", "username": username}
     if protocol == "l2tp":
+        if not re.fullmatch(r"[A-Za-z0-9._@%+=:!-]+", password):
+            raise ValueError("رمز L2TP شامل نویسهٔ پشتیبانی‌نشده است")
         path = "/etc/ppp/chap-secrets"
         with open(path, "r", encoding="utf-8") as f: lines = f.readlines()
-        lines = [line for line in lines if not line.startswith(username + " ")]
+        lines = [line for line in lines if not line.lstrip("# ").startswith(username + " ")]
         lines.append(f"{username} * {password} *\n")
         with open(path, "w", encoding="utf-8") as f: f.writelines(lines)
         return {"ok": True, "protocol": protocol, "username": username}
     if protocol == "openvpn":
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]{2,31}", username) or username == "root":
+            raise ValueError("نام کاربری OpenVPN نامعتبر است")
         check = subprocess.run(["id", username], capture_output=True, text=True)
+        identities = managed_openvpn_users()
+        if check.returncode == 0 and username not in identities:
+            raise ValueError("این نام قبلاً به یک حساب سیستم اختصاص داده شده است")
         if check.returncode != 0:
             subprocess.run(["useradd", "--no-create-home", "--shell", "/usr/sbin/nologin", username], check=True)
         subprocess.run(["chpasswd"], input=f"{username}:{password}\n", text=True, check=True)
-        with open("/etc/openvpn/codex6-users", "a", encoding="utf-8") as f: f.write(username + "\n")
-        with open("/etc/openvpn/codex6-credentials", "a", encoding="utf-8") as f: f.write(username + "\t" + password + "\n")
+        if username not in identities:
+            with open("/etc/openvpn/codex6-users", "a", encoding="utf-8") as f: f.write(username + "\n")
+        credentials = Path("/etc/openvpn/codex6-credentials")
+        lines = credentials.read_text(encoding="utf-8").splitlines() if credentials.exists() else []
+        lines = [line for line in lines if not line.startswith(username + "\t")]
+        credentials.write_text("\n".join([*lines, username + "\t" + password]) + "\n", encoding="utf-8")
         os.chmod("/etc/openvpn/codex6-credentials", 0o600)
         return {"ok": True, "protocol": protocol, "username": username}
     raise ValueError("پروتکل پشتیبانی نمی‌شود")
@@ -213,6 +258,8 @@ def toggle_vpn_user(protocol, username, enabled):
         with open(path, "w", encoding="utf-8") as f: f.writelines(out)
         return {"ok": True, "enabled": enabled, "username": username}
     if protocol == "openvpn":
+        if username == "root" or username not in managed_openvpn_users():
+            raise ValueError("کاربر مدیریت‌شده OpenVPN پیدا نشد")
         cmd = ["usermod", "-U" if enabled else "-L", username]
         subprocess.run(cmd, check=True)
         return {"ok": True, "enabled": enabled, "username": username}
@@ -233,6 +280,8 @@ def delete_vpn_user(protocol, username):
         with open("/etc/ppp/chap-secrets", "w", encoding="utf-8") as f: f.writelines(kept)
         return {"ok":True,"deleted":username}
     if protocol == "openvpn":
+        if username == "root" or username not in managed_openvpn_users():
+            raise ValueError("کاربر مدیریت‌شده OpenVPN پیدا نشد")
         if username == "mtvpn-ovpn": raise ValueError("حساب سرویس OpenVPN قابل حذف نیست")
         subprocess.run(["userdel", username], check=True)
         try:
@@ -271,8 +320,9 @@ def openvpn_config(username):
             f"<connection>\nremote {DOMAIN} 11941\nproto tcp-client\n</connection>\n"
             f"<auth-user-pass>\n{username}\n{cred}\n</auth-user-pass>\n")
     if ca: config += "<ca>\n"+ca+"</ca>\n"
-    qr=subprocess.run(["qrencode","-o","-","-t","PNG"],input=config.encode(),capture_output=True,check=True).stdout
-    return {"username":username,"filename":username+"-openvpn.ovpn","config":config,"qr":"data:image/png;base64,"+base64.b64encode(qr).decode()}
+    qr = subprocess.run(["qrencode", "-o", "-", "-t", "PNG"], input=config.encode(), capture_output=True) if shutil.which("qrencode") else None
+    qr_data = "data:image/png;base64," + base64.b64encode(qr.stdout).decode() if qr and qr.returncode == 0 else ""
+    return {"username": username, "filename": username + "-openvpn.ovpn", "config": config, "qr": qr_data}
 
 def failover_bundle(username):
     """Return a portable bundle with TCP OpenVPN and UDP L2TP backup data."""
@@ -361,7 +411,7 @@ def auth_ok(handler):
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, data, status=200):
         raw = json.dumps(data, ensure_ascii=False).encode()
-        self.send_response(status); self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+        self.send_response(status); self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
     def do_GET(self):
         if urlparse(self.path).path == "/healthz":
             self.send_json({"ok": True})
@@ -391,17 +441,18 @@ class Handler(BaseHTTPRequestHandler):
         if not auth_ok(self):
             self.send_response(401); self.send_header("WWW-Authenticate", 'Basic realm="VPN Panel"'); self.end_headers(); return
         try:
-            length = int(self.headers.get("Content-Length", "0")); body = json.loads(self.rfile.read(length) or b"{}")
+            if self.headers.get_content_type() != "application/json":
+                self.send_json({"error": "درخواست باید JSON باشد"}, 415)
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= length <= 8192:
+                self.send_json({"error": "اندازه درخواست نامعتبر است"}, 413)
+                return
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError("درخواست نامعتبر است")
             if self.path == "/api/router/toggle":
-                name = body.get("name"); enabled = bool(body.get("enabled"))
-                if name == "ovpn-codex": path = "/interface/ovpn-client/enable" if enabled else "/interface/ovpn-client/disable"; item = "*9"
-                elif name == "l2tp-codex": path = "/interface/l2tp-client/enable" if enabled else "/interface/l2tp-client/disable"; item = "*8"
-                else: raise ValueError("unsupported tunnel")
-                def apply_toggle():
-                    try: api_call([path, f"=.id={item}"])
-                    except Exception: pass
-                threading.Thread(target=apply_toggle, daemon=True).start()
-                self.send_json({"accepted": True, "name": name, "enabled": enabled}, 202)
+                self.send_json(toggle_tunnel(body.get("name"), body.get("enabled")))
             elif self.path == "/api/user":
                 self.send_json(create_vpn_user(body.get("protocol", ""), body.get("username", ""), body.get("password", "")))
             elif self.path == "/api/user/toggle":
@@ -412,14 +463,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(device_action(body.get("action", ""), body.get("mac", "")))
             elif self.path == "/api/server/restart":
                 service = body.get("service", "")
-                if not re.fullmatch(r"(?:openvpn-server@codex6|openvpn-server@codexudp|strongswan-starter|xl2tpd)", service): raise ValueError("unsupported service")
+                if not re.fullmatch(r"(?:openvpn-server@codex6|openvpn-server@codexudp|strongswan-starter|xl2tpd|codex-sstp)", service): raise ValueError("unsupported service")
                 result = safe_ssh(f"systemctl restart {service}"); self.send_json({"ok": result.returncode == 0, "output": result.stdout + result.stderr})
             else: self.send_json({"error":"not found"}, 404)
+        except ValueError as exc: self.send_json({"error": str(exc)}, 400)
         except Exception as exc: self.send_json({"error": str(exc)}, 500)
     def log_message(self, *_): pass
 
 if __name__ == "__main__":
     if not SSH_KEY and not LOCAL_SERVER:
         raise SystemExit("Set PANEL_LOCAL_SERVER=1 or PANEL_SSH_KEY before starting the panel")
-    ThreadingHTTPServer(("0.0.0.0", PANEL_PORT), Handler).serve_forever()
-
+    ThreadingHTTPServer((PANEL_BIND, PANEL_PORT), Handler).serve_forever()
