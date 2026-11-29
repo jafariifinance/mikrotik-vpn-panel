@@ -43,7 +43,8 @@ for port in "$PANEL_PORT" "$SSTP_PORT"; do
   [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) ||
     { echo 'Invalid port.' >&2; exit 2; }
 done
-[[ "$PANEL_PORT" != "$SSTP_PORT" ]] || { echo 'Panel and SSTP ports must differ.' >&2; exit 2; }
+[[ "$PANEL_PORT" != "$SSTP_PORT" && "$PANEL_PORT" != 11941 && "$SSTP_PORT" != 11941 ]] ||
+  { echo 'Panel, SSTP and OpenVPN TCP ports must differ.' >&2; exit 2; }
 [[ "$PANEL_BIND" == 127.0.0.1 || "$PANEL_BIND" == 0.0.0.0 ]] || { echo 'Invalid panel bind address.' >&2; exit 2; }
 [[ "$SOURCE_REF" =~ ^[A-Za-z0-9._/-]+$ && "$SOURCE_REF" != *..* && "$SOURCE_REF" != /* ]] ||
   { echo 'Invalid project source ref.' >&2; exit 2; }
@@ -51,6 +52,12 @@ if [[ ! "$LAN_SUBNET" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/24$ ]]; then
   echo 'LAN subnet must be an IPv4 /24 such as 10.77.0.0/24.' >&2
   exit 2
 fi
+IFS=. read -r lan_a lan_b lan_c lan_d <<<"${LAN_SUBNET%/*}"
+for octet in "$lan_a" "$lan_b" "$lan_c" "$lan_d"; do
+  [[ "$octet" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( octet <= 255 )) ||
+    { echo 'LAN subnet contains an invalid IPv4 octet.' >&2; exit 2; }
+done
+[[ "$lan_d" == 0 ]] || { echo 'Enter the LAN network address, ending in .0/24.' >&2; exit 2; }
 if [[ ! "$WAN_INTERFACE" =~ ^[A-Za-z0-9._-]+$ ]]; then
   echo 'Invalid WAN interface name.' >&2
   exit 2
